@@ -1,6 +1,14 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import asyncio
+import logging
+from pathlib import Path
+
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 
 from app.document_parser import extract_text
+from app.llm import generate_answer
+
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Document Parser Agent",
@@ -25,28 +33,26 @@ async def health_check():
     }
 
 
-@app.post("/documents/extract")
-async def upload_document(file: UploadFile = File(...)):
-
-    allowed_extensions = {".pdf", ".docx"}
-
-    from pathlib import Path
-
+@app.post("/documents/ask")
+async def ask_document(
+    file: UploadFile = File(...),
+    instruction: str = Form(...)
+):
     extension = Path(file.filename or "").suffix.lower()
 
-    if extension not in allowed_extensions:
+    if extension not in {".pdf", ".docx"}:
         raise HTTPException(
             status_code=400,
-            detail="Only PDF and DOCX files are supported"
+            detail="Only PDF and DOCX are supported"
+        )
+
+    if not instruction.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Instruction cannot be empty"
         )
 
     content = await file.read()
-
-    if not content:
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded file is empty"
-        )
 
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(
@@ -55,16 +61,39 @@ async def upload_document(file: UploadFile = File(...)):
         )
 
     try:
-        extracted_text = extract_text(content, file.filename)
+        document_text = extract_text(content, file.filename)
+
+        if not document_text.strip():
+            raise HTTPException(
+                status_code=422,
+                detail="No text found in document"
+            )
+
+        # Initial prototype limit to control input size
+        if len(document_text) > 40000:
+            raise HTTPException(
+                status_code=413,
+                detail="Document exceeds the current 40000-character limit"
+            )
+
+        answer = await asyncio.to_thread(
+            generate_answer,
+            document_text,
+            instruction
+        )
 
         return {
             "filename": file.filename,
-            "character_count": len(extracted_text),
-            "extracted_text": extracted_text
+            "instruction": instruction,
+            "answer": answer
         }
 
-    except Exception as exc:
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Document analysis failed")
         raise HTTPException(
-            status_code=422,
-            detail=f"Document extraction failed: {str(exc)}"
+            status_code=502,
+            detail="Document analysis failed. Check server logs."
         )
